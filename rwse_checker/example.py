@@ -1,4 +1,4 @@
-from rwse import RWSE_Checker, MASK
+from rwse_checker import RWSE_Checker, MASK
 from pathlib import Path
 import logging
 logging.getLogger("transformers").setLevel(logging.ERROR)
@@ -25,7 +25,7 @@ for token_res in checker.check_sentence(['I', 'want', 'too', 'buy', 'there', 'ca
 # setting magnitude parameter to control certainty threshold
 print("\nCorrections with different magnitude settings:")
 print(checker.correct("there", "I want to buy __MASK__ cars.")) # expected output: "their"
-print(checker.correct("there", "I want to buy __MASK__ cars.", magnitude=1000)) # expected output: "there", as their is less than 100x more likely
+print(checker.correct("there", "I want to buy __MASK__ cars.", magnitude=1000)) # expected output: "there", as their is less than 1000x more likely
 
 # load confusion set from file and use different model
 print("\nUsing confusion sets from file and different model:")

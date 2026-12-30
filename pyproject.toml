@@ -1,23 +1,26 @@
-[tool.poetry]
+[project]
 name = "rwse-checker"
-version = "0.0.4"
+version = "0.1.0"
 description = "Finding and correcting real-word spelling errors using masked language models."
-authors = ["dmnc-grdnr <dmnc.crl.grdnr@gmail.com>"]
+authors = [{ name = "dmnc-grdnr", email = "dmnc.crl.grdnr@gmail.com" }]
 license = "MIT"
+license-files = ["LICENSE"]
 readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "torch>=2.4.1,<3",
+  "transformers>=4.48.1,<6",
+]
 
-[tool.poetry.dependencies]
-python = "^3.9"
-dkpro-cassis = ">=0.9.1"
-transformers = "^4.48.1"
-torch = "^2.4.1"
-pytest = "^7.4.3"
+[project.urls]
+Repository = "https://github.com/zesch/rwse-checker"
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
 
 [build-system]
-requires = ["poetry-core"]
+requires = ["poetry-core>=2.2,<3"]
 build-backend = "poetry.core.masonry.api"
 
 [tool.pytest.ini_options]
-pythonpath = [
-  "rwse_checker"
-]
+testpaths = ["tests"]

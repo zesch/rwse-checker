@@ -1,11 +1,13 @@
-from cassis import Cas
-from cassis.typesystem import TypeNotFoundError, FeatureStructure
-from pathlib import Path
-from transformers import pipeline, AutoTokenizer
-from typing import List, Dict, Union, Tuple
 import csv
+import logging
 import math
-from typing import List
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import torch
+from transformers import AutoTokenizer, pipeline
+
+logger = logging.getLogger(__name__)
 
 T_SENTENCE = 'de.tudarmstadt.ukp.dkpro.core.api.segmentation.type.Sentence'
 T_RWSE = 'de.tudarmstadt.ukp.dkpro.core.api.anomaly.type.RWSE'
@@ -13,19 +15,23 @@ T_TOKEN = 'de.tudarmstadt.ukp.dkpro.core.api.segmentation.type.Token'
 
 MASK = "__MASK__"
 
+# Maximum number of masked sentences sent through the model at once
+BATCH_SIZE = 32
+
 class RWSE_Checker:
 
     def __init__(
         self,
         model_name: str,
         confusion_sets: Union[str, Path, List[List[str]]],
-        case_sensitive = False,
+        case_sensitive: bool = False,
         gpu: int = -1
     ) -> None:
         """
         :param model_name: Name of the transformer model to use.
         :param confusion_sets: Either a file path (str or Path) to a CSV-like file (comma separated),
                               or a list of lists of strings.
+        :param case_sensitive: If False, tokens, confusion sets and sentences are lowercased.
         :param gpu: GPU device id (-1 for CPU).
         """
         self.model_name = model_name
@@ -34,7 +40,9 @@ class RWSE_Checker:
         self.case_sensitive = case_sensitive
         self.confusion_sets = self._load_confusion_sets(confusion_sets)
         self.__mask_token = self._mask_token()
-        self.pipe = pipeline("fill-mask", model=self.model_name, device=self.gpu)
+        self.pipe = pipeline(
+            "fill-mask", model=self.model_name, tokenizer=self.tokenizer, device=self.gpu
+        )
 
     def __str__(self) -> str:
         # Show up to 5 keys from confusion sets for readability
@@ -72,6 +80,8 @@ class RWSE_Checker:
 
         if len(cleaned_set) < 2:
             raise ValueError("Each confusion set must have at least two items.")
+        # Drop duplicates (e.g. "Three,three" after lowercasing), keeping the order
+        cleaned_set = list(dict.fromkeys(cleaned_set))
         return {word: cleaned_set for word in cleaned_set}
 
     def _load_confusion_sets(
@@ -79,26 +89,24 @@ class RWSE_Checker:
             data: Union[str, Path, List[List[str]]]
     ) -> Dict[str, List[str]]:
         """
-        Loads confusion sets from file or list.
+        Loads confusion sets from file or list. Blank lines in files are ignored.
+        A word occurring in several sets can be confused with the members of all of them.
 
         :param data: File path (str or Path) or list of lists.
         :return: Dictionary mapping word to its confusion set.
         """
-        result = {}
-
         if isinstance(data, (str, Path)):
-            filename = str(data)
-            with open(filename, 'r', encoding='utf-8') as f:
-                reader = csv.reader(f)
-                for row in reader:
-                    result.update(self._process_confusion_set(row))
-
+            with open(data, 'r', encoding='utf-8', newline='') as f:
+                conf_sets = [row for row in csv.reader(f) if any(item.strip() for item in row)]
         elif isinstance(data, list):
-            for conf_set in data:
-                result.update(self._process_confusion_set(conf_set))
-
+            conf_sets = data
         else:
             raise TypeError("confusion_sets must be either a filepath (str/Path) or a list of lists.")
+
+        result: Dict[str, List[str]] = {}
+        for conf_set in conf_sets:
+            for word, members in self._process_confusion_set(conf_set).items():
+                result[word] = list(dict.fromkeys(result.get(word, []) + members))
 
         return result
     
@@ -123,7 +131,7 @@ class RWSE_Checker:
         """
         
         if MASK not in sentence:
-            raise ValueError('Input sentence must contain {MASK_TOKEN} as placeholder.')
+            raise ValueError(f'Input sentence must contain {MASK} as placeholder.')
 
         # Replace generic placeholder with actual mask token
         masked_sentence = sentence.replace(MASK, self.__mask_token)
@@ -138,115 +146,134 @@ class RWSE_Checker:
         else:
             return token.lower() in self.confusion_sets
 
-    def check(self, token: str, masked_sentence: str) -> List[Dict[str, float]]:
+    def _normalize(self, token: str) -> str:
+        return token if self.case_sensitive else token.lower()
+
+    def _normalize_sentence(self, sentence: str) -> str:
+        """Lowercases everything but the mask placeholder, unless case-sensitive."""
+        if self.case_sensitive:
+            return sentence
+        # Split on the placeholder, as it may be attached to punctuation ("__MASK__.")
+        lowered = MASK.join(part.lower() for part in sentence.split(MASK))
+        return " ".join(lowered.split())
+
+    def _target_id(self, word: str, masked_sentence: str) -> Tuple[Optional[int], bool]:
+        """
+        Finds the vocabulary id used to score a word at the mask position.
+        :return: Tuple of (id, whether the word is split into subwords). A split word is represented by
+        its first subword. The id is None if the model cannot represent the word at all.
+        """
+        # Many models (e.g. RoBERTa) use different ids for words with and without a preceding space
+        before = masked_sentence[:masked_sentence.index(MASK)]
+        prefix = " " if before[-1:].isspace() else ""
+        ids = self.tokenizer.encode(prefix + word, add_special_tokens=False)
+        if not ids or ids[0] == self.tokenizer.unk_token_id:
+            return None, True
+        return ids[0], len(ids) > 1
+
+    def _score(self, tokens: List[str], masked_sentences: List[str]) -> List[List[Dict[str, Any]]]:
+        """
+        Scores the confusion sets of (normalized) tokens in the corresponding masked sentences.
+        """
+        results = []
+        for start in range(0, len(tokens), BATCH_SIZE):
+            sentences = masked_sentences[start:start + BATCH_SIZE]
+            inputs = self.tokenizer(
+                [self.replace_generic_mask(sentence) for sentence in sentences],
+                return_tensors="pt", padding=True
+            )
+            is_mask = inputs["input_ids"] == self.tokenizer.mask_token_id
+            if not bool((is_mask.sum(dim=1) == 1).all()):
+                raise ValueError(f'Input sentence must contain {MASK} exactly once.')
+            mask_positions = is_mask.int().argmax(dim=1)
+
+            with torch.inference_mode():
+                logits = self.pipe.model(**inputs.to(self.pipe.device)).logits
+                rows = torch.arange(len(sentences), device=logits.device)
+                probs = logits[rows, mask_positions.to(logits.device)].float().softmax(dim=-1).cpu()
+
+            for token, sentence, sentence_probs in zip(tokens[start:start + BATCH_SIZE], sentences, probs):
+                predictions = []
+                for word in self.confusion_sets[token]:
+                    target_id, is_split = self._target_id(word, sentence)
+                    if target_id is None:
+                        logger.warning("Word '%s' cannot be represented by the model; skipping it.", word)
+                        continue
+                    predictions.append({
+                        "score": sentence_probs[target_id].item(),
+                        "token": target_id,
+                        "token_str": word,
+                        "sequence": sentence.replace(MASK, word),
+                        "oov_fallback": is_split,
+                    })
+                predictions.sort(key=lambda prediction: prediction["score"], reverse=True)
+                results.append(predictions)
+        return results
+
+    def check(self, token: str, masked_sentence: str) -> List[Dict[str, Any]]:
         """
         Checks the given token in the context of the masked sentence.
         :param token: The token to check.
         :param masked_sentence: The sentence with a mask token in place of the token to check
-        :return: List of predictions with their scores.
+        :return: List of predictions with their scores, best first. Words that are not in the model
+        vocabulary are scored by their first subword and marked with "oov_fallback".
         """
-        
-        if not self.case_sensitive:
-            token = token.lower()
-            masked_sentence = " ".join([
-                    w if w == MASK else w.lower()
-                    for w in masked_sentence.split()
-                ])
-    
+        token = self._normalize(token)
         if not self.in_confusion_sets(token):
-            print(f"Token '{token}' not found in confusion sets. Not running pipeline.")
+            logger.info("Token '%s' not found in confusion sets. Not running model.", token)
             return []
 
-        results = self.pipe(self.replace_generic_mask(masked_sentence), targets=self.confusion_sets[token])
-        
-        return results
-    
-    def check_sentence(self, tokens: List[str]) -> List[List[Dict[str, float]]]:
+        return self._score([token], [self._normalize_sentence(masked_sentence)])[0]
+
+    def check_sentence(self, tokens: List[str]) -> List[List[Dict[str, Any]]]:
         """
         Checks all tokens in the given sentence.
         :param tokens: List of tokens in the sentence.
-        :return: List of lists of predictions for each token with their scores.
+        :return: List of lists of predictions with their scores, one for each token in a confusion set.
         """
-        results = []
-        for token in tokens:
-            if not self.case_sensitive:
-                token = token.lower()
+        to_check = []
+        masked_sentences = []
+        for i, token in enumerate(tokens):
             if self.in_confusion_sets(token):
-                masked_sentence = ' '.join([MASK if t == token else t for t in tokens])
-                token_results = self.check(token, masked_sentence)
-                results.append(token_results)
-        return results
+                to_check.append(self._normalize(token))
+                # Mask by position, as the same word may occur more than once
+                masked = ' '.join(tokens[:i] + [MASK] + tokens[i + 1:])
+                masked_sentences.append(self._normalize_sentence(masked))
+        return self._score(to_check, masked_sentences)
 
-    def correct(self, token: str, masked_sentence: str, magnitude=10) -> Tuple[str, float, bool]:
+    def correct(self, token: str, masked_sentence: str, magnitude: float = 10) -> Tuple[str, float, bool]:
         """
         Suggests a correction (from the currently active confusion sets) for the given token in the context of the masked sentence.
         :param token: The token to check.
         :param masked_sentence: The sentence with a mask token in place of the token to check
         :param magnitude: The certainty threshold multiplier.
-        :return: Tuple of (suggested correction, certainty, whether oov fallback was used). Returns (original token, certainty, whether oov fallback was used) if no better suggestion. 
+        :return: Tuple of (suggested correction, certainty, whether oov fallback was used). Returns the original token
+        (lowercased unless case-sensitive) with a certainty of 0 if there is no better suggestion.
+        The oov fallback is used if the token or the suggestion is not in the model vocabulary and
+        was scored by its first subword only, which makes the result less reliable.
         Certainty here expresses the log-ratio. 
         So a certainty of 1 means that the result is ten times bigger than the original. 
         A certainty of 2 means the result is one hundred times bigger, etc.
         """
-
-        # Lowercase handling except MASK
-        if not self.case_sensitive:
-            token = token.lower()
-            masked_sentence = " ".join([
-                w if w == MASK else w.lower()
-                for w in masked_sentence.split()
-            ])
-
-        # --- Subword fallback logic ---
-        subwords = self.tokenizer.tokenize(token)
-        if len(subwords) == 1 and subwords[0] == token:
-            search_token = token
-            oov_fallback_used = False
-        else:
-            search_token = subwords[0].lstrip('##')
-            oov_fallback_used = True
-            print(f"Token '{token}' not in vocabulary; using first subword fallback '{search_token}'.")
-
+        token = self._normalize(token)
         results = self.check(token, masked_sentence)
 
-        # Return original/fallback if no predictions
-        if not results:
-            print("No predictions, returning original or fallback token.")
-            return search_token, 0, oov_fallback_used
+        target = next((result for result in results if result["token_str"] == token), None)
+        if target is None:
+            return token, 0.0, False
 
-        target_score = None
-        for result in results:
-            # Use sequence inclusion for robustness
-            if search_token in str(result.get("sequence", "")):
-                target_score = result["score"]
-                break
+        best = results[0]
+        target_score = target["score"]
+        if best["score"] <= target_score or best["score"] <= target_score * magnitude:
+            return token, 0.0, target["oov_fallback"]
 
-        if target_score is None:
-            print(f"Token '{search_token}' not found in any predicted sequence; returning fallback.")
-            return search_token, 0, oov_fallback_used
-
-        threshold = min(target_score * magnitude, 1.0)
-
-        best_token = search_token
-        best_score = target_score
-
-        for result in results:
-            candidate = str(result["token_str"])
-            score = result["score"]
-            # Only consider alternatives above threshold and not equal to input/fallback
-            if candidate != search_token and score > threshold and score > best_score:
-                best_token = candidate
-                best_score = score
-
-        # Certainty: order-of-magnitude difference compared to original/fallback
-        if best_token == search_token:
-            certainty = 0.0
-        elif best_score > 0:
-            certainty = math.log10(best_score) - math.log10(target_score)
+        # Certainty: order-of-magnitude difference compared to original
+        if target_score > 0:
+            certainty = math.log10(best["score"]) - math.log10(target_score)
         else:
-            certainty = 0.0
+            certainty = math.inf
+        return best["token_str"], certainty, target["oov_fallback"] or best["oov_fallback"]
 
-        return best_token, certainty, oov_fallback_used
 
 if __name__ == "__main__":
     rwse = RWSE_Checker(

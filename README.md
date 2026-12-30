@@ -5,23 +5,44 @@ rwse-checker is a modern Transformer-based implementation of earlier probabilist
 It detects RWSEs with a good balance between missing errors and raising too many false alarms. 
 The confusion sets are dynamically configurable, allowing teachers to easily adjust which errors trigger feedback.
 
-## Example Usage
+## Installation
+
+Requires Python 3.11 or newer.
 
 ```
-from rwse import RWSE_Checker 
+pip install rwse-checker   # or: uv add rwse-checker / poetry add rwse-checker
+```
 
-checker = RWSE_Checker()
-checker.set_confusion_sets([['their','there'],['to','too','two']])
+For development, clone the repository and use the tool of your choice:
 
-print(checker.check("there", "I want to buy [MASK] cars."))
-print(checker.check("too", "I want [MASK] buy their cars."))
+| | install | run tests |
+|---|---|---|
+| uv | `uv sync` | `uv run pytest` |
+| pip (>= 25.1) | `pip install -e . --group dev` | `pytest` |
+| Poetry (>= 2.2) | `poetry install` | `poetry run pytest` |
+
+## Example Usage
+
+```python
+from rwse_checker import RWSE_Checker
+
+checker = RWSE_Checker(
+    model_name="bert-base-uncased",
+    confusion_sets=[['their','there'],['to','too','two']]  # or the path to a comma-separated file
+)
+
+# returns (suggestion, certainty, whether a word was not in the model vocabulary)
+print(checker.correct("there", "I want to buy __MASK__ cars."))
+print(checker.correct("too", "I want __MASK__ buy their cars."))
 ```
 which yields
 ```
-('their', 0.003510827198624611)
-('to', 0.9989504218101501)
+('their', 2.112848155924129, False)
+('to', 5.380054309159413, False)
 ```
 
+A certainty of 2 means that the suggestion is 10² times more likely than the original word.
+See [example.py](rwse_checker/example.py) for more (run it with `python -m rwse_checker.example`).
 
 ## Citation
 If you are using this tool, please cite
